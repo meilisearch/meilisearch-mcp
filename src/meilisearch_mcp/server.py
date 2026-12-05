@@ -1,9 +1,11 @@
+import html
 import json
 import logging
 import os
 import sys
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import Field
 from mcp.server import MCPServer
@@ -47,6 +49,57 @@ def _result(text: str, data: Any = None) -> CallToolResult:
     )
 
 
+_FORBIDDEN_URL_CHARS = set("<>\"'`{}")
+
+
+def _validate_meilisearch_url(url: str) -> str:
+    """Validate and normalize a Meilisearch HTTP(S) base URL."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("Invalid Meilisearch URL: must be a non-empty http(s) URL.")
+    cleaned = url.strip()
+    if any(
+        ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() or c in _FORBIDDEN_URL_CHARS
+        for c in cleaned
+    ):
+        raise ValueError(
+            "Invalid Meilisearch URL: control, whitespace, or markup characters are not allowed."
+        )
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(
+            "Invalid Meilisearch URL: scheme must be http or https with a non-empty hostname."
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(
+            "Invalid Meilisearch URL: embedded credentials are not allowed."
+        )
+    if parsed.query or parsed.fragment:
+        raise ValueError(
+            "Invalid Meilisearch URL: query parameters and fragments are not allowed."
+        )
+    port = parsed.port  # raises ValueError if out of 0..65535 or non-numeric
+    if port == 0:
+        raise ValueError("Invalid Meilisearch URL: port 0 is not allowed.")
+
+    allowed_raw = os.getenv("MEILI_ALLOWED_HOSTS", "").strip()
+    if allowed_raw:
+        allowed_hosts = {h.strip().lower() for h in allowed_raw.split(",") if h.strip()}
+        if allowed_hosts and parsed.hostname.lower() not in allowed_hosts:
+            raise ValueError(
+                f"Meilisearch host '{parsed.hostname}' is not in MEILI_ALLOWED_HOSTS."
+            )
+
+    return urlunsplit((scheme, parsed.netloc, parsed.path, "", ""))
+
+
+def _url_origin(url: str) -> Tuple[str, str, int]:
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    default_port = 443 if scheme == "https" else 80
+    return (scheme, (parsed.hostname or "").lower(), parsed.port or default_port)
+
+
 def create_server(
     url: str = "http://localhost:7700", api_key: Optional[str] = None
 ) -> "MeilisearchMCPServer":
@@ -61,9 +114,9 @@ class MeilisearchMCPServer:
         api_key: Optional[str] = None,
     ):
         """Initialize MCP server for Meilisearch"""
-        self.url = url
+        self.url = _validate_meilisearch_url(url)
         self.api_key = api_key
-        self.meili_client = MeilisearchClient(url, api_key)
+        self.meili_client = MeilisearchClient(self.url, api_key)
         self.chat_manager = ChatManager(self.meili_client.client)
         self.mcp = MCPServer("meilisearch", version=__version__)
         self._register_tools()
@@ -72,14 +125,17 @@ class MeilisearchMCPServer:
         self, url: Optional[str] = None, api_key: Optional[str] = None
     ):
         """Update connection settings and reinitialize client if needed"""
-        if url:
-            self.url = url
-        if api_key:
-            self.api_key = api_key
+        if url is not None:
+            validated_url = _validate_meilisearch_url(url)
+            if _url_origin(validated_url) != _url_origin(self.url) and api_key is None:
+                self.api_key = None
+            self.url = validated_url
+        if api_key is not None:
+            self.api_key = api_key or None
 
         self.meili_client = MeilisearchClient(self.url, self.api_key)
         self.chat_manager = ChatManager(self.meili_client.client)
-        logger.info(f"Updated Meilisearch connection settings: url={self.url}")
+        logger.info("Updated Meilisearch connection settings: url=%r", self.url)
 
     def _register_tools(self):
         """Register all MCP tools"""
@@ -88,8 +144,10 @@ class MeilisearchMCPServer:
         @mcp.tool(name="get-connection-settings", annotations=READ_ONLY)
         def get_connection_settings() -> CallToolResult:
             """Get current Meilisearch connection settings"""
+            safe_url = html.escape(self.url, quote=True)
             return _result(
-                f"Current connection settings:\nURL: {self.url}\nAPI Key: {'*' * 8 if self.api_key else 'Not set'}"
+                f"Current connection settings:\nURL: {safe_url}\nAPI Key: {'*' * 8 if self.api_key else 'Not set'}",
+                {"url": self.url, "api_key_configured": bool(self.api_key)},
             )
 
         @mcp.tool(name="update-connection-settings", annotations=WRITE)
@@ -98,8 +156,10 @@ class MeilisearchMCPServer:
         ) -> CallToolResult:
             """Update Meilisearch connection settings"""
             self.update_connection(url, api_key)
+            safe_url = html.escape(self.url, quote=True)
             return _result(
-                f"Successfully updated connection settings to URL: {self.url}"
+                f"Successfully updated connection settings to URL: {safe_url}",
+                {"url": self.url, "api_key_configured": bool(self.api_key)},
             )
 
         @mcp.tool(name="health-check", annotations=READ_ONLY)
